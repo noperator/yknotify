@@ -8,6 +8,7 @@ import (
 	"log"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -26,6 +27,7 @@ type LogEntry struct {
 }
 
 type TouchState struct {
+	mu            sync.Mutex
 	fido2Needed   bool
 	openPGPNeeded bool
 	lastNotify    time.Time
@@ -37,6 +39,8 @@ type TouchEvent struct {
 }
 
 func (ts *TouchState) checkAndNotify() {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
 	now := time.Now()
 	if now.Sub(ts.lastNotify) < time.Second {
 		return
@@ -80,7 +84,7 @@ func streamLogs() error {
 
 	state := &TouchState{}
 	scanner := bufio.NewScanner(stdout)
-	yubiKeyClients := make(map[string]bool)
+	fido2 := newFIDO2Tracker(ioregIsYubiKeyFIDO, log.Printf)
 
 	go func() {
 		ticker := time.NewTicker(time.Second)
@@ -95,37 +99,20 @@ func streamLogs() error {
 			continue
 		}
 
+		state.mu.Lock()
 		switch {
 		case entry.ProcessImagePath == "/kernel" &&
 			strings.HasSuffix(entry.SenderImagePath, "IOHIDFamily"):
-			msg := entry.EventMessage
-
-			// e.g., AppleUserUSBHostHIDDevice:0x100000c81 open by IOHIDLibUserClient:0x10016f869 (0x1)
-			// Other HID types (e.g., AppleUSBTopCaseHIDDriver) do not correspond to YubiKey and will trigger a false positive.
-			if strings.Contains(msg, "AppleUserUSBHostHIDDevice:") && strings.Contains(msg, "open by IOHIDLibUserClient:") {
-				parts := strings.Split(msg, " open by ")
-				if len(parts) == 2 {
-					clientID := strings.Split(parts[1], " ")[0]
-					yubiKeyClients[clientID] = true
-				}
-			}
-
-			// e.g., IOHIDLibUserClient:0x10016f869 startQueue
-			// Only trigger FIDO2 for tracked YubiKey clients.
-			if strings.HasSuffix(msg, "startQueue") {
-				clientID := strings.Split(msg, " ")[0]
-				state.fido2Needed = yubiKeyClients[clientID]
-			} else if strings.HasSuffix(msg, "stopQueue") {
-				clientID := strings.Split(msg, " ")[0]
-				if yubiKeyClients[clientID] {
-					state.fido2Needed = false
-				}
+			if ev, ok := parseHIDMessage(entry.EventMessage); ok {
+				fido2.handle(ev)
+				state.fido2Needed = fido2.needed()
 			}
 
 		case strings.HasSuffix(entry.ProcessImagePath, "usbsmartcardreaderd") &&
 			strings.HasSuffix(entry.Subsystem, "CryptoTokenKit"):
 			state.openPGPNeeded = entry.EventMessage == "Time extension received"
 		}
+		state.mu.Unlock()
 		state.checkAndNotify()
 	}
 
